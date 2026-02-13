@@ -24,7 +24,7 @@ nanobot-oss-pub is a production-ready autonomous agent framework that enables:
 
 ```bash
 # Clone the repository
-git clone https://github.com/geonu/nanobot-oss-pub.git
+git clone https://github.com/fbtopg/nanobot-oss-pub.git
 cd nanobot-oss-pub
 
 # Install with hatch
