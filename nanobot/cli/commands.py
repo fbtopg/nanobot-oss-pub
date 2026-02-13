@@ -382,8 +382,24 @@ def gateway(
     
     console.print(f"[green]✓[/green] Heartbeat: every 30m")
     
+    # Phase 5: Health/metrics server
+    health_server = None
+    try:
+        from nanobot.observability.health import HealthServer
+        health_server = HealthServer(
+            agent_loop=agent,
+            bus=bus,
+            channels=channels,
+            port=config.gateway.port + 1,
+        )
+        console.print(f"[green]✓[/green] Health server: http://0.0.0.0:{config.gateway.port + 1}/status")
+    except Exception as e:
+        console.print(f"[yellow]Warning: Health server not available: {e}[/yellow]")
+
     async def run():
         try:
+            if health_server:
+                await health_server.start()
             await cron.start()
             await heartbeat.start()
             await asyncio.gather(
@@ -392,14 +408,14 @@ def gateway(
             )
         except KeyboardInterrupt:
             console.print("\nShutting down...")
+            if health_server:
+                await health_server.stop()
             heartbeat.stop()
             cron.stop()
             agent.stop()
             await channels.stop_all()
-    
+
     asyncio.run(run())
-
-
 
 
 # ============================================================================
@@ -830,14 +846,13 @@ def status():
         from nanobot.providers.registry import PROVIDERS
 
         console.print(f"Model: {config.agents.defaults.model}")
-        
+
         # Check API keys from registry
         for spec in PROVIDERS:
             p = getattr(config.providers, spec.name, None)
             if p is None:
                 continue
             if spec.is_local:
-                # Local deployments show api_base instead of api_key
                 if p.api_base:
                     console.print(f"{spec.label}: [green]✓ {p.api_base}[/green]")
                 else:
@@ -846,6 +861,58 @@ def status():
                 has_key = bool(p.api_key)
                 console.print(f"{spec.label}: {'[green]✓[/green]' if has_key else '[dim]not set[/dim]'}")
 
+    # Phase 5: Live metrics from running gateway
+    console.print("\n── Live Gateway ────────────────────────────")
+    try:
+        import urllib.request
+        import json
 
-if __name__ == "__main__":
-    app()
+        health_port = config.gateway.port + 1
+        health_url = f"http://localhost:{health_port}/health"
+
+        with urllib.request.urlopen(health_url, timeout=3) as resp:
+            health = json.loads(resp.read())
+
+        metrics_url = f"http://localhost:{health_port}/metrics"
+        with urllib.request.urlopen(metrics_url, timeout=3) as resp:
+            metrics = json.loads(resp.read())
+
+        agent = metrics.get("agent", {})
+        bus = metrics.get("bus", {})
+        subsystems = metrics.get("subsystems", {})
+        system = metrics.get("system", {})
+
+        status_str = "[green]✅ RUNNING[/green]" if health.get("status") == "healthy" else "[red]❌ UNHEALTHY[/red]"
+        console.print(f"  Gateway:     {status_str}")
+        console.print(f"  Uptime:      {metrics.get('uptime_human', '?')}")
+        console.print(f"  PID:         {system.get('pid', '?')}")
+        console.print(f"  Memory:      {system.get('memory_mb', '?')} MB")
+
+        console.print(f"\n── Agent Metrics ───────────────────────────")
+        console.print(f"  Completed:   [green]{agent.get('tasks_completed', 0)}[/green]")
+        console.print(f"  Failed:      [red]{agent.get('tasks_failed', 0)}[/red]")
+        console.print(f"  Tokens:      {agent.get('total_tokens', 0):,}")
+        console.print(f"  Tool calls:  {agent.get('tool_calls', 0)}")
+        console.print(f"  Yields:      {agent.get('human_yields', 0)}")
+        console.print(f"  Queue:       {bus.get('inbound_queue', 0)} in / {bus.get('outbound_queue', 0)} out")
+
+        console.print(f"\n── Subsystems ──────────────────────────────")
+        for name, loaded in subsystems.items():
+            icon = "[green]✅[/green]" if loaded else "[red]❌[/red]"
+            console.print(f"  {name:20s} {icon}")
+
+        console.print(f"\n── Tools ({len(agent.get('tool_names', []))}) ─────────────────────────────")
+        console.print(f"  {', '.join(agent.get('tool_names', []))}")
+
+        if "channels" in metrics:
+            console.print(f"\n── Channels ────────────────────────────────")
+            console.print(f"  {', '.join(metrics['channels'].get('enabled', []))}")
+
+    except urllib.error.URLError:
+        console.print("  [yellow]⚠ Gateway not running[/yellow]")
+        console.print(f"  Start with: nanobot gateway")
+        console.print(f"  Or: sudo systemctl start nanobot")
+    except Exception as e:
+        console.print(f"  [red]Error: {e}[/red]")
+        if __name__ == "__main__":
+            app()
