@@ -1,0 +1,80 @@
+# =============================================================================
+# nanobot-oss-pub Systemd Service
+# =============================================================================
+# Installation:
+#   1. Copy this file to /etc/systemd/system/nanobot.service
+#   2. Update paths and user below to match your installation
+#   3. Create /var/lib/nanobot and chown to the service user
+#   4. Run: systemctl daemon-reload
+#   5. Run: systemctl enable nanobot
+#   6. Run: systemctl start nanobot
+# =============================================================================
+
+[Unit]
+Description=nanobot-oss-pub Autonomous AI Agent
+Documentation=https://github.com/geonu/nanobot-oss-pub
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+
+# User and group (create with: useradd -r -s /bin/false nanobot)
+User=nanobot
+Group=nanobot
+
+# Working directory
+WorkingDirectory=/opt/nanobot-oss-pub
+
+# Environment file
+EnvironmentFile=/opt/nanobot-oss-pub/.env
+
+# Additional environment variables
+Environment="PYTHONUNBUFFERED=1"
+Environment="PYTHONDONTWRITEBYTECODE=1"
+Environment="DATABASE_PATH=/var/lib/nanobot/nanobot.db"
+Environment="LOG_FILE=/var/log/nanobot/nanobot.log"
+
+# Exec command
+ExecStart=/opt/nanobot-oss-pub/venv/bin/python -m nanobot run
+ExecReload=/bin/kill -HUP $MAINPID
+
+# Restart policy
+Restart=on-failure
+RestartSec=5
+StartLimitInterval=60s
+StartLimitBurst=3
+
+# Graceful shutdown
+TimeoutStopSec=30
+KillSignal=SIGTERM
+
+# Security hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/nanobot /var/log/nanobot
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=false
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+RemoveIPC=true
+RestrictNamespaces=true
+
+# Resource limits
+LimitNOFILE=65536
+LimitNPROC=4096
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=nanobot
+
+[Install]
+WantedBy=multi-user.target

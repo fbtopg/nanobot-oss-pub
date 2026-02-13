@@ -1,0 +1,84 @@
+# =============================================================================
+# nanobot-oss-pub Docker Compose
+# =============================================================================
+
+version: "3.8"
+
+services:
+  nanobot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: production
+    image: nanobot-oss-pub:latest
+    container_name: nanobot
+    restart: unless-stopped
+
+    # Environment configuration
+    env_file:
+      - .env
+
+    # Environment overrides (optional)
+    environment:
+      # Ensure data path points to mounted volume
+      - DATABASE_PATH=/data/nanobot.db
+      - LOG_FILE=/data/nanobot.log
+      # Runtime settings
+      - PYTHONUNBUFFERED=1
+
+    # Persistent data volume
+    volumes:
+      - ./data:/data
+
+    # Resource limits
+    deploy:
+      resources:
+        limits:
+          cpus: '2'
+          memory: 1G
+        reservations:
+          cpus: '0.5'
+          memory: 256M
+
+    # Logging configuration
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+    # Network (isolated by default)
+    networks:
+      - nanobot-network
+
+    # Health check
+    healthcheck:
+      test: ["CMD", "python", "-c", "import nanobot; print('OK')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+  # Optional: LiteLLM Proxy for local model support
+  litellm-proxy:
+    image: ghcr.io/berriai/litellm:latest
+    container_name: nanobot-litellm
+    restart: unless-stopped
+    profiles:
+      - litellm
+    env_file:
+      - .env
+    volumes:
+      - ./data/litellm_config.yaml:/app/config.yaml:ro
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    ports:
+      - "4000:4000"
+    networks:
+      - nanobot-network
+    depends_on:
+      - nanobot
+
+networks:
+  nanobot-network:
+    driver: bridge
+    internal: false
