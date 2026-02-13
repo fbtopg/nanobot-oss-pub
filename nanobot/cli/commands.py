@@ -370,6 +370,7 @@ def gateway(
     
     # Create channel manager
     channels = ChannelManager(config, bus, session_manager=session_manager)
+    channels.set_agent_loop(agent)
     
     if channels.enabled_channels:
         console.print(f"[green]✓[/green] Channels enabled: {', '.join(channels.enabled_channels)}")
@@ -398,6 +399,10 @@ def gateway(
 
     async def run():
         try:
+            # Replay unacked messages from WAL (crash recovery)
+            replayed = await bus.replay_unacked()
+            if replayed:
+                console.print(f"[green]✓[/green] WAL: replayed {replayed} unacked messages")
             if health_server:
                 await health_server.start()
             await cron.start()
@@ -414,6 +419,8 @@ def gateway(
             cron.stop()
             agent.stop()
             await channels.stop_all()
+            if hasattr(bus, '_wal') and bus._wal:
+                bus._wal.flush()
 
     asyncio.run(run())
 

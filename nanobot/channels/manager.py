@@ -33,7 +33,14 @@ class ChannelManager:
         self.channels: dict[str, BaseChannel] = {}
         self._dispatch_task: asyncio.Task | None = None
         
+        self._agent_loop = None
         self._init_channels()
+
+    def set_agent_loop(self, agent_loop) -> None:
+        """Wire agent loop to channels for /stop, /workers commands."""
+        self._agent_loop = agent_loop
+        for channel in self.channels.values():
+            channel._agent_loop = agent_loop
     
     def _init_channels(self) -> None:
         """Initialize channels based on config."""

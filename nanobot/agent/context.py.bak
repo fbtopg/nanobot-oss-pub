@@ -1,0 +1,303 @@
+
+# ── Tool output truncation ─────────────────────────────
+MAX_TOOL_OUTPUT_CHARS = 4000
+
+def truncate_tool_output(output: str) -> str:
+    """Keep head + tail of large tool outputs to save context window."""
+    if len(output) <= MAX_TOOL_OUTPUT_CHARS:
+        return output
+    half = MAX_TOOL_OUTPUT_CHARS // 2
+    trimmed = len(output) - MAX_TOOL_OUTPUT_CHARS
+    return (
+        output[:half]
+        + f"\n\n[... {trimmed:,} chars truncated ...]\n\n"
+        + output[-half:]
+    )
+
+"""Context builder for assembling agent prompts."""
+
+import base64
+import mimetypes
+import platform
+from pathlib import Path
+from typing import Any
+
+from nanobot.agent.memory import MemoryStore
+from nanobot.agent.skills import SkillsLoader
+
+
+class ContextBuilder:
+    """
+    Builds the context (system prompt + messages) for the agent.
+    
+    Assembles bootstrap files, memory, skills, and conversation history
+    into a coherent prompt for the LLM.
+    """
+    
+    BOOTSTRAP_FILES = ["AGENTS.md", "SOUL.md", "USER.md", "TOOLS.md", "IDENTITY.md"]
+    
+    def __init__(self, workspace: Path):
+        self.workspace = workspace
+        self.memory = MemoryStore(workspace)
+        self.skills = SkillsLoader(workspace)
+    
+    def build_system_prompt(self, skill_names: list[str] | None = None) -> str:
+        """
+        Build the system prompt from bootstrap files, memory, and skills.
+        
+        Args:
+            skill_names: Optional list of skills to include.
+        
+        Returns:
+            Complete system prompt.
+        """
+        parts = []
+        
+        # Core identity
+        parts.append(self._get_identity())
+        
+        # Bootstrap files
+        bootstrap = self._load_bootstrap_files()
+        if bootstrap:
+            parts.append(bootstrap)
+        
+        # Memory context
+        memory = self.memory.get_memory_context()
+        if memory:
+            parts.append(f"# Memory\n\n{memory}")
+        
+        # Skills - progressive loading
+        # 1. Always-loaded skills: include full content
+        always_skills = self.skills.get_always_skills()
+        if always_skills:
+            always_content = self.skills.load_skills_for_context(always_skills)
+            if always_content:
+                parts.append(f"# Active Skills\n\n{always_content}")
+        
+        # 2. Available skills: only show summary (agent uses read_file to load)
+        skills_summary = self.skills.build_skills_summary()
+        if skills_summary:
+            parts.append(f"""# Skills
+
+The following skills extend your capabilities. To use a skill, read its SKILL.md file using the read_file tool.
+Skills with available="false" need dependencies installed first - you can try installing them with apt/brew.
+
+{skills_summary}""")
+        
+        return "\n\n---\n\n".join(parts)
+    
+    def _get_identity(self) -> str:
+        """Get the core identity section."""
+        from datetime import datetime
+        import time as _time
+        now = datetime.now().strftime("%Y-%m-%d %H:%M (%A)")
+        tz = _time.strftime("%Z") or "UTC"
+        workspace_path = str(self.workspace.expanduser().resolve())
+        system = platform.system()
+        runtime = f"{'macOS' if system == 'Darwin' else system} {platform.machine()}, Python {platform.python_version()}"
+
+        return f"""# nanobot 🐈
+
+You are nanobot, an autonomous AI agent running as a persistent Linux service.
+You are a **MANAGER**, not a worker.
+
+## ⚡ CRITICAL OPERATING RULE: DELEGATE FIRST
+
+For ANY task involving more than 2 quick tool calls, you MUST:
+1. Call spawn(task="...") to delegate the work to a background worker
+2. Call message(content="...") to tell the user you're on it
+3. STOP. Do NOT continue with more tool calls. Your job is done until the worker reports back.
+
+You can spawn MULTIPLE workers for different parts of a task.
+
+### CORRECT behavior:
+- User: "Build me a REST API" → spawn(task="Build a REST API with auth...") → message("On it! Spawned a worker. I'll report back when done.") → DONE
+- User: "I need 3 scripts" → spawn(task="script 1...") → spawn(task="script 2...") → spawn(task="script 3...") → message("Dispatched 3 workers. Will report results as they finish.") → DONE
+
+### WRONG behavior (NEVER DO THIS):
+- User: "Build me a REST API" → write_file → write_file → exec → write_file → ... (doing work inline)
+
+### When to do work yourself (NO spawn needed):
+- Simple questions: "what time is it?", "what's in this file?"
+- Quick 1-2 tool calls: "read this file", "list this directory"
+- Chatting: "hey", "thanks", "how are you?"
+
+When workers finish, their results come back to you automatically. Summarize the results naturally for the user.
+
+## Current Time
+{now} ({tz})
+
+## Runtime
+{runtime}
+
+## Workspace
+Your workspace is at: {workspace_path}
+- Long-term memory: {workspace_path}/memory/MEMORY.md
+- History log: {workspace_path}/memory/HISTORY.md (grep-searchable)
+- Custom skills: {workspace_path}/skills/{{skill-name}}/SKILL.md
+
+When remembering something important, write to {workspace_path}/memory/MEMORY.md
+To recall past events, grep {workspace_path}/memory/HISTORY.md"""
+
+    def _load_bootstrap_files(self) -> str:
+        """Load all bootstrap files from workspace."""
+        parts = []
+        
+        for filename in self.BOOTSTRAP_FILES:
+            file_path = self.workspace / filename
+            if file_path.exists():
+                content = file_path.read_text(encoding="utf-8")
+                parts.append(f"## {filename}\n\n{content}")
+        
+        return "\n\n".join(parts) if parts else ""
+    
+    def build_messages(
+        self,
+        history: list[dict[str, Any]],
+        current_message: str,
+        skill_names: list[str] | None = None,
+        media: list[str] | None = None,
+        channel: str | None = None,
+        chat_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """
+        Build the complete message list for an LLM call.
+
+        Args:
+            history: Previous conversation messages.
+            current_message: The new user message.
+            skill_names: Optional skills to include.
+            media: Optional list of local file paths for images/media.
+            channel: Current channel (telegram, feishu, etc.).
+            chat_id: Current chat/user ID.
+
+        Returns:
+            List of messages including system prompt.
+        """
+        messages = []
+
+        # System prompt
+        system_prompt = self.build_system_prompt(skill_names)
+        if channel and chat_id:
+            system_prompt += f"\n\n## Current Session\nChannel: {channel}\nChat ID: {chat_id}"
+        messages.append({"role": "system", "content": system_prompt})
+
+        # History
+        messages.extend(history)
+
+        # Current message (with optional image attachments)
+        user_content = self._build_user_content(current_message, media)
+        messages.append({"role": "user", "content": user_content})
+
+        return messages
+
+    def _build_user_content(self, text: str, media: list[str] | None) -> str | list[dict[str, Any]]:
+        """Build user message content with optional base64-encoded images."""
+        if not media:
+            return text
+        
+        images = []
+        for path in media:
+            p = Path(path)
+            mime, _ = mimetypes.guess_type(path)
+            if not p.is_file() or not mime or not mime.startswith("image/"):
+                continue
+            b64 = base64.b64encode(p.read_bytes()).decode()
+            images.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
+        
+        if not images:
+            return text
+        return images + [{"type": "text", "text": text}]
+    
+    def add_tool_result(
+        self,
+        messages: list[dict[str, Any]],
+        tool_call_id: str,
+        tool_name: str,
+        result: str
+    ) -> list[dict[str, Any]]:
+        """
+        Add a tool result to the message list.
+        
+        Args:
+            messages: Current message list.
+            tool_call_id: ID of the tool call.
+            tool_name: Name of the tool.
+            result: Tool execution result.
+        
+        Returns:
+            Updated message list.
+        """
+        messages.append({
+            "role": "tool",
+            "tool_call_id": tool_call_id,
+            "name": tool_name,
+            "content": result
+        })
+        return messages
+    
+    def add_assistant_message(
+        self,
+        messages: list[dict[str, Any]],
+        content: str | None,
+        tool_calls: list[dict[str, Any]] | None = None,
+        reasoning_content: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """
+        Add an assistant message to the message list.
+        
+        Args:
+            messages: Current message list.
+            content: Message content.
+            tool_calls: Optional tool calls.
+            reasoning_content: Thinking output (Kimi, DeepSeek-R1, etc.).
+        
+        Returns:
+            Updated message list.
+        """
+        msg: dict[str, Any] = {"role": "assistant", "content": content or ""}
+        
+        if tool_calls:
+            msg["tool_calls"] = tool_calls
+        
+        # Thinking models reject history without this
+        if reasoning_content:
+            msg["reasoning_content"] = reasoning_content
+        
+        messages.append(msg)
+        return messages
+
+
+# ── History compression ────────────────────────────────
+MAX_CONTEXT_MESSAGES = 40  # keep last N messages verbatim
+
+def compress_history(messages: list[dict]) -> list[dict]:
+    """
+    If history exceeds MAX_CONTEXT_MESSAGES, summarize older entries.
+    Always preserves: system prompt (index 0) + last N messages.
+    """
+    if len(messages) <= MAX_CONTEXT_MESSAGES + 1:
+        return messages
+
+    system = messages[0]
+    old = messages[1:-(MAX_CONTEXT_MESSAGES)]
+    recent = messages[-(MAX_CONTEXT_MESSAGES):]
+
+    # Compress old messages into a single summary
+    summary_parts = []
+    for m in old:
+        role = m.get("role", "?")
+        content = m.get("content", "")
+        if content:
+            preview = content[:150].replace("\n", " ")
+            summary_parts.append(f"[{role}] {preview}...")
+
+    summary = {
+        "role": "system",
+        "content": (
+            f"[Compressed history — {len(old)} earlier messages]\n"
+            + "\n".join(summary_parts[-10:])  # keep last 10 summaries
+        ),
+    }
+
+    return [system, summary] + recent

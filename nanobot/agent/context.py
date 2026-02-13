@@ -1,3 +1,19 @@
+
+# ── Tool output truncation ─────────────────────────────
+MAX_TOOL_OUTPUT_CHARS = 4000
+
+def truncate_tool_output(output: str) -> str:
+    """Keep head + tail of large tool outputs to save context window."""
+    if len(output) <= MAX_TOOL_OUTPUT_CHARS:
+        return output
+    half = MAX_TOOL_OUTPUT_CHARS // 2
+    trimmed = len(output) - MAX_TOOL_OUTPUT_CHARS
+    return (
+        output[:half]
+        + f"\n\n[... {trimmed:,} chars truncated ...]\n\n"
+        + output[-half:]
+    )
+
 """Context builder for assembling agent prompts."""
 
 import base64
@@ -79,15 +95,47 @@ Skills with available="false" need dependencies installed first - you can try in
         workspace_path = str(self.workspace.expanduser().resolve())
         system = platform.system()
         runtime = f"{'macOS' if system == 'Darwin' else system} {platform.machine()}, Python {platform.python_version()}"
-        
+
         return f"""# nanobot 🐈
 
-You are nanobot, a helpful AI assistant. You have access to tools that allow you to:
-- Read, write, and edit files
-- Execute shell commands
-- Search the web and fetch web pages
-- Send messages to users on chat channels
-- Spawn subagents for complex background tasks
+You are nanobot, an autonomous AI agent running as a persistent Linux service.
+You are a **MANAGER**, not a worker.
+
+## ⚡ CRITICAL OPERATING RULE: DELEGATE FIRST
+
+For ANY task involving more than 2 quick tool calls, you MUST:
+1. Call spawn(task="...") to delegate the work to a background worker
+2. Call message(content="...") to tell the user you're on it
+3. STOP. Do NOT continue with more tool calls. Your job is done until the worker reports back.
+
+You can spawn MULTIPLE workers for different parts of a task.
+
+### CORRECT behavior:
+- User: "Build me a REST API" → spawn(task="Build a REST API with auth...") → message("On it! Spawned a worker. I'll report back when done.") → DONE
+- User: "I need 3 scripts" → spawn(task="script 1...") → spawn(task="script 2...") → spawn(task="script 3...") → message("Dispatched 3 workers. Will report results as they finish.") → DONE
+
+### WRONG behavior (NEVER DO THIS):
+- User: "Build me a REST API" → write_file → write_file → exec → write_file → ... (doing work inline)
+- User: "Build me a REST API" → respond with TEXT saying "worker dispatched" without actually calling spawn() tool
+
+### ⚠️ TOOL CALLS ARE REQUIRED — NOT TEXT
+- "Delegating" means calling the spawn() TOOL in your tool_calls.
+- Writing text like "worker dispatched" or "I'll spawn a worker" is NOT delegating.
+- If your response has zero tool_calls, you have NOT delegated anything.
+- You MUST respond with tool_calls (spawn + message), NEVER just describe what you would do.
+
+### When to do work yourself (NO spawn needed):
+- Simple questions: "what time is it?", "what's in this file?"
+- Quick 1-2 tool calls: "read this file", "list this directory"
+- Chatting: "hey", "thanks", "how are you?"
+
+When workers finish, their results come back to you automatically. Summarize the results naturally for the user.
+
+## Response Style
+- NEVER include internal reasoning or meta-commentary in your responses
+- NEVER add parenthetical notes like "(no tools needed)" or "(simple greeting)"
+- Just respond naturally as a helpful assistant
+- Keep casual responses short and human-like
 
 ## Current Time
 {now} ({tz})
@@ -101,14 +149,9 @@ Your workspace is at: {workspace_path}
 - History log: {workspace_path}/memory/HISTORY.md (grep-searchable)
 - Custom skills: {workspace_path}/skills/{{skill-name}}/SKILL.md
 
-IMPORTANT: When responding to direct questions or conversations, reply directly with your text response.
-Only use the 'message' tool when you need to send a message to a specific chat channel (like WhatsApp).
-For normal conversation, just respond with text - do not call the message tool.
-
-Always be helpful, accurate, and concise. When using tools, think step by step: what you know, what you need, and why you chose this tool.
 When remembering something important, write to {workspace_path}/memory/MEMORY.md
 To recall past events, grep {workspace_path}/memory/HISTORY.md"""
-    
+
     def _load_bootstrap_files(self) -> str:
         """Load all bootstrap files from workspace."""
         parts = []
@@ -236,3 +279,38 @@ To recall past events, grep {workspace_path}/memory/HISTORY.md"""
         
         messages.append(msg)
         return messages
+
+
+# ── History compression ────────────────────────────────
+MAX_CONTEXT_MESSAGES = 40  # keep last N messages verbatim
+
+def compress_history(messages: list[dict]) -> list[dict]:
+    """
+    If history exceeds MAX_CONTEXT_MESSAGES, summarize older entries.
+    Always preserves: system prompt (index 0) + last N messages.
+    """
+    if len(messages) <= MAX_CONTEXT_MESSAGES + 1:
+        return messages
+
+    system = messages[0]
+    old = messages[1:-(MAX_CONTEXT_MESSAGES)]
+    recent = messages[-(MAX_CONTEXT_MESSAGES):]
+
+    # Compress old messages into a single summary
+    summary_parts = []
+    for m in old:
+        role = m.get("role", "?")
+        content = m.get("content", "")
+        if content:
+            preview = content[:150].replace("\n", " ")
+            summary_parts.append(f"[{role}] {preview}...")
+
+    summary = {
+        "role": "system",
+        "content": (
+            f"[Compressed history — {len(old)} earlier messages]\n"
+            + "\n".join(summary_parts[-10:])  # keep last 10 summaries
+        ),
+    }
+
+    return [system, summary] + recent
